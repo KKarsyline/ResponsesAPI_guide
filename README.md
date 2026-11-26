@@ -201,7 +201,7 @@ print(second.output_text)  # 第二轮仍能引用第一轮约定的简称
 
 ## 6. 怎样开启自动压缩，压缩后怎样带回关键上下文
 
-长对话里，可以让 OpenAI 在上下文超过指定 token 数时自动压缩，用更少的 token 保留后续对话所需的信息。沿用第 2 节的 Python 示例，在每次 `responses.create` 请求里加上 `context_management` 即可。下面的 **660,000** 是我们应用选用的阈值。接入其他模型时，可以按模型的上下文窗口和应用希望保留的对话长度调整。[OpenAI 压缩指南](https://developers.openai.com/api/docs/guides/compaction)
+长对话里，可以让 OpenAI 在上下文超过指定 token 数时自动压缩，用更少的 token 保留后续对话所需的信息。沿用第 2 节的 Python 示例，在每次 `responses.create` 请求里加上 `context_management` 即可。下面的 **250,000** 是我们应用选用的阈值。接入其他模型时，可以按模型的上下文窗口和应用希望保留的对话长度调整。[OpenAI 压缩指南](https://developers.openai.com/api/docs/guides/compaction)
 
 ```python
 response = client.responses.create(
@@ -209,7 +209,7 @@ response = client.responses.create(
     store=True,
     previous_response_id=second.id,
     input="把我们刚才对 Brief 的约定写成一句话。",
-    context_management=[{"type": "compaction", "compact_threshold": 660_000}],
+    context_management=[{"type": "compaction", "compact_threshold": 250_000}],
 )
 ```
 
