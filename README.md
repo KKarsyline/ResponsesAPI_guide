@@ -199,7 +199,75 @@ print(second.output_text)  # 第二轮仍能引用第一轮约定的简称
 
 带 17 个工具的短历史实测中，首轮读到 0，**写入了 18,473 个 12 小时缓存 tokens**；第二轮读回这 18,473 个，第 3–6 轮加权命中率为 **96.33%**。在另一次长历史测试里，第六轮 34,955 个输入 tokens 中有 **33,951 个**命中；第七轮刻意开新链、从本地重新提供历史，仍读回 **18,473 个**。这正是长期应用把稳定内容放在最前面的收益。
 
-## 6. 接入时踩过的坑
+## 6. 怎样开启自动压缩，压缩后怎样带回关键上下文
+
+长对话里，可以让 OpenAI 在上下文超过指定 token 数时自动压缩，用更少的 token 保留后续对话所需的信息。沿用第 2 节的 Python 示例，在每次 `responses.create` 请求里加上 `context_management` 即可。下面的 **660,000** 是我们应用选用的阈值。接入其他模型时，可以按模型的上下文窗口和应用希望保留的对话长度调整。[OpenAI 压缩指南](https://developers.openai.com/api/docs/guides/compaction)
+
+```python
+response = client.responses.create(
+    model=model,
+    store=True,
+    previous_response_id=second.id,
+    input="把我们刚才对 Brief 的约定写成一句话。",
+    context_management=[{"type": "compaction", "compact_threshold": 660_000}],
+)
+```
+
+### 怎样检测这一轮是否发生了压缩
+
+OpenAI 把一次响应的输出放在 `response.output` 列表里。模型的文字回复是 `type == "message"` 的条目；服务端执行压缩时，会额外返回一个 `type == "compaction"` 的条目。应用只需检查每个条目的 `type`，不用解析加密内容。[OpenAI 压缩指南](https://developers.openai.com/api/docs/guides/compaction#server-side-compaction)
+
+接着上面的 Python 请求，拿到 `response` 后可以这样检查：
+
+```python
+compacted = False
+for item in response.output:
+    if item.type == "compaction":
+        compacted = True
+        break
+
+print("下一次从本地恢复上下文" if compacted else "下一次沿响应 ID 续聊")
+```
+
+如果应用使用流式输出，可以在接收事件时做同样的检查。下面的 `stream` 是 `client.responses.create(..., stream=True)` 返回的事件流：
+
+```python
+compacted = False
+for event in stream:
+    if event.type == "response.output_text.delta":
+        print(event.delta, end="", flush=True)
+
+    elif event.type in ("response.output_item.added", "response.output_item.done"):
+        if event.item.type == "compaction":
+            compacted = True
+
+    elif event.type == "response.completed":
+        compacted = compacted or any(
+            item.type == "compaction" for item in event.response.output
+        )
+        # 当前回答已完成。下一次调用据此选择本地恢复或沿 ID 续聊。
+        restore_on_next_call = compacted
+```
+
+同一个压缩条目可能在 `added`、`done` 和最终响应里都出现。示例每次都只把同一个标记设为 `True`，等当前回答完成后再决定下一次请求怎么发，所以一次压缩只触发一次恢复。
+
+### 压缩后，从本地恢复关键上下文
+
+通常，下一次请求继续引用 `response.id`，就能沿用 OpenAI 压缩后的上下文。对于自己保存聊天历史的应用，还有一种做法：**把压缩当作第 4 节「从本地恢复」的一个触发条件。** 这样，应用可以决定哪些内容要原样带回来。例如用户刚刚纠正了 Brief 的定义，恢复时可以直接放入那条用户原话。[OpenAI 会话状态指南](https://developers.openai.com/api/docs/guides/conversation-state)
+
+假设第二轮发生了压缩，我们的应用会这样处理：
+
+| 时机 | 应用怎么做 |
+|---|---|
+| 第二轮响应完成 | 正常显示并保存回答。检测到 `compaction` 后，把当前分支标为「下一次从本地恢复」。 |
+| 第三轮发出请求 | 省略 `previous_response_id`，用当前版本的固定规则、本地摘要、摘要之后的近期对话原文和本轮新输入组成 `input`，建立新链。 |
+| 第四轮继续聊 | 如果第三轮正常完成且没有再次压缩，就保存并引用第三轮的新响应 ID，照常追加新消息。 |
+
+这里的「下一次」指**下一次模型调用**。如果模型刚调用了工具，应用要把原来的 `function_call` 和已经取得的 `function_call_output` 按 `call_id` 配对带回，这样模型可以接着使用结果，工具只执行一次。
+
+我们用 `gpt-6.2-sol` 做了四轮实测。为了在短对话里观察到压缩，只把第二轮的测试阈值临时降到 12,000 token。第二轮收到了官方 `compaction` 条目，第三轮请求带回了本地上下文，第四轮恢复用响应 ID 续聊。整个过程只恢复了一次。
+
+## 7. 接入时踩过的坑
 
 **给历史消息加缓存断点时，要保留消息原来的内容类型。** 短对话里，我们一直用字符串回传旧回复，续聊正常。历史变长后，30 分钟断点落在一条旧的模型回复上，程序为了加断点，把字符串展开成了 `{"type": "input_text", ...}`。同一段文字，OpenAI 这时返回了 400。在那条 `assistant` 历史消息里把内容块改为 `output_text`，保留原文和断点，请求就通过了。判断内容块类型要看这段话最初由谁生成。
 
